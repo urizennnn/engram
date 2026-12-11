@@ -31,7 +31,6 @@ export default function Viewer({ item, onItem, onClose }: { item: ViewerItem; on
   const [docx, setDocx] = useState("");
   const [err, setErr] = useState("");
   const [address, setAddress] = useState(item.kind === "web" ? item.url : "");
-  const [title, setTitle] = useState("");
   const [loading, setLoading] = useState(false);
   const editing = useRef(false);
   // The browser shows web pages, PDFs and images.
@@ -44,7 +43,7 @@ export default function Viewer({ item, onItem, onClose }: { item: ViewerItem; on
 
   // Work out how to show a file.
   useEffect(() => {
-    setFile(null); setDocx(""); setErr(""); setTitle("");
+    setFile(null); setDocx(""); setErr("");
     if (item.kind !== "file") { setAddress(item.url); return; }
     api.viewFile(item.path).then(async (f) => {
       setFile(f);
@@ -61,17 +60,22 @@ export default function Viewer({ item, onItem, onClose }: { item: ViewerItem; on
     if (!webUrl) { void api.browserVisible(false); return; }
     const b = box();
     api.browserOpen(webUrl, b.x, b.y, b.w, b.h).catch((e) => setErr(errText(e)));
-    const place = () => { if (slot.current) { const p = box(); void api.browserPlace(p.x, p.y, p.w, p.h); } };
-    const ro = new ResizeObserver(place);
-    ro.observe(slot.current!);
-    window.addEventListener("resize", place);
+    // The browser is a native view, so follow the slot whenever it moves or resizes (a ResizeObserver misses moves).
+    let last = `${b.x},${b.y},${b.w},${b.h}`;
+    const place = () => { if (slot.current) { const p = box(); last = `${p.x},${p.y},${p.w},${p.h}`; void api.browserPlace(p.x, p.y, p.w, p.h); } };
+    let frame = 0;
+    const watch = () => {
+      if (slot.current) { const p = box(); if (`${p.x},${p.y},${p.w},${p.h}` !== last) place(); }
+      frame = requestAnimationFrame(watch);
+    };
+    frame = requestAnimationFrame(watch);
     let covered = false;
     const mo = new MutationObserver(() => {
       const now = !!document.querySelector(COVERS);
       if (now !== covered) { covered = now; void api.browserVisible(!now); if (!now) place(); }
     });
     mo.observe(document.body, { childList: true, subtree: true });
-    return () => { ro.disconnect(); mo.disconnect(); window.removeEventListener("resize", place); };
+    return () => { cancelAnimationFrame(frame); mo.disconnect(); };
   }, [webUrl]);
   useEffect(() => () => void api.browserVisible(false), []);
 
@@ -80,8 +84,7 @@ export default function Viewer({ item, onItem, onClose }: { item: ViewerItem; on
       setLoading(payload.loading);
       if (!editing.current && !payload.url.startsWith("engram-file:")) setAddress(payload.url);
     });
-    const t = listen<string>("browser-title", ({ payload }) => setTitle(payload));
-    return () => { void a.then((f) => f()); void t.then((f) => f()); };
+    return () => void a.then((f) => f());
   }, []);
 
   const pickFile = async () => {
@@ -130,7 +133,6 @@ export default function Viewer({ item, onItem, onClose }: { item: ViewerItem; on
           {close}
         </header>
       )}
-      {title && item.kind === "web" && <div className="viewer-title faint">{title}</div>}
       {err && <div className="error viewer-error">{err}</div>}
       <div className="viewer-body">
         {webUrl ? (

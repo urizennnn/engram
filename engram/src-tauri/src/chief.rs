@@ -149,7 +149,7 @@ fn tools() -> Value {
     json!([
         {"name": "overview", "description": "Every workspace, product and session in Engram, with ids, status and what each session is doing.",
          "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "start_session", "description": "Create a session and start it with a first message. Give a product_id to work in that product's folder, or only a workspace_id for a session with no folder yet. It appears on the user's board.",
+        {"name": "start_session", "description": "Create a session and start it with a first message. Give a product_id to work in that product's folder, only a workspace_id for a session in that workspace with no folder yet, or neither for a free session. It appears on the user's board.",
          "inputSchema": {"type": "object", "required": ["prompt"], "properties": {
             "prompt": {"type": "string", "description": "The first message: a complete, self-contained task."},
             "workspace_id": id("Workspace to put it in, when there is no product."),
@@ -224,9 +224,6 @@ async fn call(app: &AppHandle, name: &str, a: &Value) -> R<String> {
                 return Err("mode must be default, acceptEdits or plan".into());
             }
             let (ws, product) = (arg_id(a, "workspace_id")?, arg_id(a, "product_id")?);
-            if ws.is_none() && product.is_none() {
-                return Err("Give a product_id or a workspace_id. Call overview to see them.".into());
-            }
             let title = a["title"].as_str().unwrap_or("").to_string();
             let s = crate::new_session(app, ws, product, None, title, prompt, true, Some(mode), "dispatched").await?;
             Ok(format!("Started session #{} “{}”. Engram will tell you when it finishes or needs the user.", s.id, s.title))

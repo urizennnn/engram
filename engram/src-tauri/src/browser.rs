@@ -21,13 +21,18 @@ pub struct Browser {
     files: Mutex<HashMap<String, PathBuf>>,
 }
 
-/// A place in the page, in the coordinates of the view both web views sit in. On macOS the page's view
-/// starts below the title bar while the browser is placed from the window's top, so shift by the page's offset.
-fn rect(app: &AppHandle, x: f64, y: f64, w: f64, h: f64) -> tauri::Rect {
+/// A place in the page (`vh` is the page's visible height), in window coordinates for the browser view.
+/// On macOS the main view fills the whole window but its page starts below the title bar, an inset that
+/// Tauri doesn't report: it is the view's height minus the page's.
+fn rect(app: &AppHandle, x: f64, y: f64, w: f64, h: f64, vh: f64) -> tauri::Rect {
     let (dx, dy) = app
         .get_webview("main")
         .and_then(|m| Some((m.bounds().ok()?, m.window().scale_factor().ok()?)))
-        .map(|(b, scale)| b.position.to_logical::<f64>(scale).into())
+        .map(|(b, scale)| {
+            let (px, py): (f64, f64) = b.position.to_logical::<f64>(scale).into();
+            let mh = b.size.to_logical::<f64>(scale).height;
+            (px, py + (mh - vh).max(0.0))
+        })
         .unwrap_or((0.0, 0.0));
     tauri::Rect { position: LogicalPosition::new(x + dx, y + dy).into(), size: LogicalSize::new(w.max(1.0), h.max(1.0)).into() }
 }
@@ -39,7 +44,7 @@ fn allowed(url: &Url) -> bool {
 
 impl Browser {
     /// Show `url` in the browser at the given place in the window, creating the browser the first time.
-    pub fn open(&self, app: &AppHandle, url: &str, x: f64, y: f64, w: f64, h: f64) -> R<()> {
+    pub fn open(&self, app: &AppHandle, url: &str, x: f64, y: f64, w: f64, h: f64, vh: f64) -> R<()> {
         let url: Url = url.parse().map_err(|_| format!("Not a web address: {url}"))?;
         if !allowed(&url) {
             return Err("Engram's browser only opens web pages".into());
@@ -47,7 +52,7 @@ impl Browser {
         let mut view = self.view.lock().unwrap();
         if let Some(v) = view.as_ref() {
             v.navigate(url).map_err(|e| e.to_string())?;
-            v.set_bounds(rect(app, x, y, w, h)).map_err(|e| e.to_string())?;
+            v.set_bounds(rect(app, x, y, w, h, vh)).map_err(|e| e.to_string())?;
             return v.show().map_err(|e| e.to_string());
         }
         let window = app.get_window("main").ok_or("No main window")?;
@@ -67,19 +72,16 @@ impl Browser {
             .on_page_load(move |_, p| {
                 let loading = matches!(p.event(), PageLoadEvent::Started);
                 let _ = h2.emit("browser-page", json!({"url": p.url().as_str(), "loading": loading}));
-            })
-            .on_document_title_changed(|v, title| {
-                let _ = v.emit("browser-title", title);
             });
-        let r = rect(app, x, y, w, h);
+        let r = rect(app, x, y, w, h, vh);
         let v = window.add_child(builder, r.position, r.size).map_err(|e| e.to_string())?;
         *view = Some(v);
         Ok(())
     }
 
-    pub fn place(&self, app: &AppHandle, x: f64, y: f64, w: f64, h: f64) -> R<()> {
+    pub fn place(&self, app: &AppHandle, x: f64, y: f64, w: f64, h: f64, vh: f64) -> R<()> {
         match self.view.lock().unwrap().as_ref() {
-            Some(v) => v.set_bounds(rect(app, x, y, w, h)).map_err(|e| e.to_string()),
+            Some(v) => v.set_bounds(rect(app, x, y, w, h, vh)).map_err(|e| e.to_string()),
             None => Ok(()),
         }
     }

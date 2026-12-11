@@ -34,7 +34,9 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "minimumSystemVersion": "15.0",
+      "entitlements": "./Entitlements.plist"
     }
   }
 }

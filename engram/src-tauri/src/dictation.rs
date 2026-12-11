@@ -61,6 +61,12 @@ impl Dictation {
         Ok(())
     }
 
+    /// Free the speech model (and its GPU memory). Call before the app exits.
+    pub fn unload(&self) {
+        self.cancel();
+        self.model.lock().unwrap().take();
+    }
+
     pub fn cancel(&self) {
         if let Some(r) = self.rec.lock().unwrap().take() {
             let _ = r.stop.send(());
@@ -75,6 +81,10 @@ impl Dictation {
         let audio = resample(&samples, rate, RATE);
         if audio.len() < RATE as usize / 3 {
             return Err("That was too short to hear anything".into());
+        }
+        // Whisper invents words ("you") for silence, and silence is what macOS sends when the mic is blocked.
+        if silent(&audio) {
+            return Err("Engram heard only silence. Check that the microphone works and that Engram may use it: System Settings → Privacy & Security → Microphone.".into());
         }
         Ok(audio)
     }
@@ -152,6 +162,11 @@ fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
 }
 
 /// Whisper's text without its markers for silence and sounds, like [BLANK_AUDIO] or (wind blowing).
+/// No sound above about -54 dBFS: a blocked or muted microphone.
+fn silent(audio: &[f32]) -> bool {
+    audio.iter().all(|x| x.abs() < 0.002)
+}
+
 fn clean(text: &str) -> String {
     let mut out = String::new();
     let mut depth = 0;
@@ -176,6 +191,7 @@ mod tests {
         assert_eq!(resample(&x, 48_000, 16_000).len(), 16_000);
         assert_eq!(resample(&x, 16_000, 16_000).len(), 48_000);
         assert_eq!(clean(" [BLANK_AUDIO] "), "");
+        assert!(silent(&[0.0; 16_000]) && silent(&[0.001; 100]) && !silent(&x));
         assert_eq!(clean(" Fix the  login bug (keyboard clicking) please."), "Fix the login bug please.");
     }
 

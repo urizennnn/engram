@@ -504,13 +504,13 @@ async fn download_model(app: AppHandle) -> R<()> {
 // Async on purpose: sync commands run on the main thread, and webview calls wait for it.
 
 #[tauri::command]
-async fn browser_open(app: AppHandle, url: String, x: f64, y: f64, w: f64, h: f64) -> R<()> {
-    app.state::<AppState>().browser.open(&app, &url, x, y, w, h)
+async fn browser_open(app: AppHandle, url: String, x: f64, y: f64, w: f64, h: f64, vh: f64) -> R<()> {
+    app.state::<AppState>().browser.open(&app, &url, x, y, w, h, vh)
 }
 
 #[tauri::command]
-async fn browser_place(app: AppHandle, x: f64, y: f64, w: f64, h: f64) -> R<()> {
-    app.state::<AppState>().browser.place(&app, x, y, w, h)
+async fn browser_place(app: AppHandle, x: f64, y: f64, w: f64, h: f64, vh: f64) -> R<()> {
+    app.state::<AppState>().browser.place(&app, x, y, w, h, vh)
 }
 
 /// Hide the browser (`visible` false) while something covers the pane, or show it again.
@@ -898,8 +898,14 @@ pub fn run() {
             open_with_default_app,
             cancel
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Whisper's GPU code aborts at process exit if the model still holds GPU memory.
+            if let tauri::RunEvent::Exit = event {
+                app.state::<AppState>().dictation.unload();
+            }
+        });
 }
 
 #[cfg(test)]
