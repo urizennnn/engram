@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Engram app icon on the macOS icon grid (824 px tile with 100 px margin). Source for `tauri icon`. -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#0F1012"/>
+  <g transform="translate(203 203) scale(12.875)">
+    <circle cx="24" cy="24" r="13" fill="none" stroke="#EDEEF0" stroke-width="4"/>
+    <circle cx="33.2" cy="14.8" r="5.5" fill="#8FB4FF" stroke="#0F1012" stroke-width="3"/>
+  </g>
+</svg>

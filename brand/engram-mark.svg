@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <!-- Engram mark for UI use. Ring follows text colour; the mask cuts the gap round the dot on any background. -->
+  <mask id="gap"><rect width="48" height="48" fill="#fff"/><circle cx="33.2" cy="14.8" r="8.5" fill="#000"/></mask>
+  <circle cx="24" cy="24" r="13" fill="none" stroke="currentColor" stroke-width="4" mask="url(#gap)"/>
+  <circle cx="33.2" cy="14.8" r="5.5" fill="#8FB4FF"/>
+</svg>

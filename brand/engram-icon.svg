@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Engram app icon, "Trace" mark. Source for `tauri icon` (convert to 1024 PNG first). -->
+  <rect width="1024" height="1024" rx="230" fill="#0F1012"/>
+  <g transform="translate(128 128) scale(16)">
+    <circle cx="24" cy="24" r="13" fill="none" stroke="#EDEEF0" stroke-width="4"/>
+    <circle cx="33.2" cy="14.8" r="5.5" fill="#8FB4FF" stroke="#0F1012" stroke-width="3"/>
+  </g>
+</svg>
