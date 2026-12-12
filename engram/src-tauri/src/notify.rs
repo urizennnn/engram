@@ -48,47 +48,6 @@ pub fn show(id: &str, title: &str, body: &str) -> bool {
     true
 }
 
-/// `engram notify-test`: asks for permission, sends one banner, and prints what macOS answers.
-#[cfg(target_os = "macos")]
-pub fn test() {
-    use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
-    use std::{sync::mpsc, time::Duration};
-    if !bundled() {
-        return println!("Run this from inside Engram.app: Engram.app/Contents/MacOS/engram notify-test");
-    }
-    let center = UNUserNotificationCenter::currentNotificationCenter();
-    let (tx, rx) = mpsc::channel::<String>();
-    let wait = |what: &str| println!("{}", rx.recv_timeout(Duration::from_secs(60)).unwrap_or(format!("{what}: no answer from macOS")));
-
-    let t = tx.clone();
-    let asked = block2::RcBlock::new(move |ok: objc2::runtime::Bool, err: *mut objc2_foundation::NSError| {
-        let _ = t.send(format!("permission granted: {} {:?}", ok.as_bool(), unsafe { err.as_ref() }.map(|e| e.localizedDescription())));
-    });
-    center.requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound, &asked);
-    wait("permission");
-
-    let t = tx.clone();
-    let settings = block2::RcBlock::new(move |s: std::ptr::NonNull<objc2_user_notifications::UNNotificationSettings>| {
-        let s = unsafe { s.as_ref() };
-        let _ = t.send(format!("status {:?}, alerts {:?}, style {:?}", s.authorizationStatus(), s.alertSetting(), s.alertStyle()));
-    });
-    center.getNotificationSettingsWithCompletionHandler(&settings);
-    wait("settings");
-
-    let t = tx.clone();
-    let sent = block2::RcBlock::new(move |err: *mut objc2_foundation::NSError| {
-        let _ = t.send(match unsafe { err.as_ref() } {
-            Some(e) => format!("banner failed: {}", e.localizedDescription()),
-            None => "banner delivered to Notification Center".to_string(),
-        });
-    });
-    center.addNotificationRequest_withCompletionHandler(&request("engram-test", "Engram", "Test notification: banners work."), Some(&sent));
-    wait("banner");
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn test() {}
-
 #[cfg(not(target_os = "macos"))]
 pub fn request_permission() {}
 

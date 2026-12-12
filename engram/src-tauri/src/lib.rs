@@ -1,5 +1,6 @@
 mod acp;
 mod browser;
+mod import;
 mod chief;
 mod db;
 mod dictation;
@@ -37,8 +38,6 @@ type R<T> = Result<T, String>;
 fn e<E: ToString>(x: E) -> String {
     x.to_string()
 }
-
-pub use notify::test as notify_test;
 
 pub fn serve_memory(ws_dir: &str, product_dir: &str) {
     memory::serve(ws_dir, product_dir)
@@ -88,6 +87,10 @@ fn list_all(st: tauri::State<AppState>) -> R<All> {
 
 #[tauri::command]
 fn create_workspace(st: tauri::State<AppState>, name: String) -> R<db::Workspace> {
+    add_workspace(&st, &name)
+}
+
+pub(crate) fn add_workspace(st: &AppState, name: &str) -> R<db::Workspace> {
     let name = name.trim();
     if name.is_empty() {
         return Err("Give the workspace a name".into());
@@ -203,11 +206,11 @@ async fn set_mode(app: AppHandle, session_id: i64, mode: String) -> R<()> {
 }
 
 /// Start (or reuse) the agent process for a session and open its ACP session.
-async fn ensure_agent(app: &AppHandle, sid: i64) -> R<Arc<Agent>> {
+/// The bool is true when Claude Code no longer had the session to resume, so it starts without the conversation.
+async fn ensure_agent(app: &AppHandle, sid: i64) -> R<(Arc<Agent>, bool)> {
     let st = app.state::<AppState>();
-    let mut agents = st.agents.lock().await;
-    if let Some(a) = agents.get(&sid) {
-        return Ok(a.clone());
+    if let Some(a) = st.agents.lock().await.get(&sid) {
+        return Ok((a.clone(), false));
     }
     let (s, p, w) = {
         let c = st.db.lock().unwrap();
@@ -228,13 +231,25 @@ async fn ensure_agent(app: &AppHandle, sid: i64) -> R<Arc<Agent>> {
     };
     let h = app.clone();
     let agent = Agent::spawn(AGENT_CMD, move |m| on_agent_msg(&h, sid, m)).await.map_err(|err| format!("Could not start Claude Code: {err}"))?;
+    // In the map while it starts, so its requests get answers, but without holding the map: starting takes
+    // seconds, and Stop and permission answers in other sessions need it meanwhile.
+    st.agents.lock().await.insert(sid, agent.clone());
+    let started = open_session(&st, &agent, sid, &s, w.as_ref(), cwd, product_dir).await;
+    if started.is_err() {
+        st.agents.lock().await.remove(&sid);
+    }
+    Ok((agent, started?))
+}
+
+/// Initialize a new agent and open (resume, or else start) the session's ACP session. True when a resume failed.
+async fn open_session(st: &AppState, agent: &Agent, sid: i64, s: &db::Session, w: Option<&db::Workspace>, cwd: String, product_dir: String) -> R<bool> {
     agent
         .request("initialize", json!({"protocolVersion": 1, "clientCapabilities": {"mcpCapabilities": {"acp": true}}, "clientInfo": {"name": "engram", "version": env!("CARGO_PKG_VERSION")}}))
         .await?;
     let exe = std::env::current_exe().map_err(e)?;
     // Your connectors, plus the memory server when there is a workspace (free sessions have none).
     let mut servers = settings::mcp_servers(&settings::load(&st.root), settings::secret);
-    if let Some(w) = &w {
+    if let Some(w) = w {
         servers.push(json!({"name": "memory", "command": exe, "args": ["mcp-memory", w.dir, product_dir], "env": []}));
     }
     if s.role == "chief" {
@@ -248,6 +263,7 @@ async fn ensure_agent(app: &AppHandle, sid: i64) -> R<Arc<Agent>> {
             acp_id = Some(old.clone());
         }
     }
+    let lost = s.acp_session_id.is_some() && acp_id.is_none();
     let acp_id = match acp_id {
         Some(id) => id,
         None => {
@@ -259,8 +275,7 @@ async fn ensure_agent(app: &AppHandle, sid: i64) -> R<Arc<Agent>> {
     // Always set the mode: the adapter otherwise starts in the user's own Claude Code default, which may not ask first.
     agent.request("session/set_mode", json!({"sessionId": acp_id, "modeId": s.mode})).await?;
     db::set_session(&st.db.lock().unwrap(), sid, "acp_session_id", &acp_id).map_err(e)?;
-    agents.insert(sid, agent.clone());
-    Ok(agent)
+    Ok(lost)
 }
 
 /// Mark a session as stopped with an error shown in its conversation.
@@ -301,8 +316,7 @@ fn start_turn(app: &AppHandle, sid: i64, text: String, auto: bool) -> R<()> {
         }
         // Context goes in front of the first prompt, and again after a move (a fresh Claude session).
         let events = db::events(&c, sid).map_err(e)?;
-        let moved = events.iter().rposition(|ev| ev.kind == "moved");
-        let first = !events[moved.map_or(0, |i| i + 1)..].iter().any(|ev| ev.kind == "user");
+        let (first, moved) = context_needed(&events);
         let context = if first {
             let p = s.product_id.map(|id| db::product(&c, id)).transpose().map_err(e)?;
             let w = s.workspace_id.map(|id| db::workspace(&c, id)).transpose().map_err(e)?;
@@ -313,8 +327,12 @@ fn start_turn(app: &AppHandle, sid: i64, text: String, auto: bool) -> R<()> {
                 Some(w) => memory::context_block(&w.name, p.as_ref().map(|p| p.name.as_str()), parent.as_deref(), &w.dir, pd),
                 None => parent.map(|t| format!("This is a sub-session of the session \"{t}\". Stay within the task below.\n\n")).unwrap_or_default(),
             };
-            if moved.is_some() {
-                ctx = format!("{}{}", ctx, transcript(&events));
+            if let Some(i) = moved {
+                let why = match events[i].kind.as_str() {
+                    "imported" => format!("This conversation was imported from {} into Engram. It worked in {}. Here is the conversation so far.", events[i].payload["from"].as_str().unwrap_or("another tool"), events[i].payload["cwd"].as_str().unwrap_or("another folder")),
+                    _ => "This session was just moved here. Here is the conversation so far; files from its earlier folder were not moved.".to_string(),
+                };
+                ctx = format!("{}{}", ctx, transcript(&events, &why));
             }
             format!("{}{brief}{ctx}", settings::about_you(&settings::load(&st.root)))
         } else {
@@ -333,9 +351,17 @@ fn start_turn(app: &AppHandle, sid: i64, text: String, auto: bool) -> R<()> {
     // Starting Claude Code can take seconds, so the reply goes back now and the turn runs in the background.
     let h = app.clone();
     tauri::async_runtime::spawn(async move {
-        let agent = match ensure_agent(&h, sid).await {
+        let (agent, lost) = match ensure_agent(&h, sid).await {
             Ok(a) => a,
             Err(err) => return fail(&h, sid, &err),
+        };
+        // Claude Code deletes old conversations (after 30 days by default): give the new Claude what it lost.
+        let context = if lost && !context.contains("<engram-earlier-conversation>") {
+            let events = db::events(&h.state::<AppState>().db.lock().unwrap(), sid).unwrap_or_default();
+            let before: Vec<_> = events.into_iter().filter(|ev| ev.id < user_event.id).collect();
+            format!("{}{context}", transcript(&before, "Claude Code no longer had this conversation, so here it is so far."))
+        } else {
+            context
         };
         let _ = db::set_session(&h.state::<AppState>().db.lock().unwrap(), sid, "activity", &"Thinking…");
         emit_session(&h, sid);
@@ -358,8 +384,15 @@ fn start_turn(app: &AppHandle, sid: i64, text: String, auto: bool) -> R<()> {
     Ok(())
 }
 
+/// Whether the next message is the first since Claude last started fresh (so it gets Engram's context), and the
+/// event after which that happened: a move, or an import Claude Code can't resume. Claude then also gets the conversation so far.
+fn context_needed(events: &[db::Event]) -> (bool, Option<usize>) {
+    let moved = events.iter().rposition(|ev| ev.kind == "moved" || (ev.kind == "imported" && ev.payload["handover"] == true));
+    (!events[moved.map_or(0, |i| i + 1)..].iter().any(|ev| ev.kind == "user"), moved)
+}
+
 /// The conversation so far as plain text, newest kept when it is long.
-fn transcript(events: &[db::Event]) -> String {
+fn transcript(events: &[db::Event], why: &str) -> String {
     let mut t = String::new();
     for ev in events {
         let who = match ev.kind.as_str() {
@@ -369,7 +402,7 @@ fn transcript(events: &[db::Event]) -> String {
         };
         t += &format!("{who}: {}\n\n", ev.payload["text"].as_str().unwrap_or(""));
     }
-    const MAX: usize = 12000;
+    const MAX: usize = 40_000;
     if t.len() > MAX {
         let mut cut = t.len() - MAX;
         while !t.is_char_boundary(cut) {
@@ -377,36 +410,108 @@ fn transcript(events: &[db::Event]) -> String {
         }
         t = format!("(earlier messages left out)\n{}", &t[cut..]);
     }
-    format!("<engram-earlier-conversation>\nThis session was just moved into the product folder above. Here is the conversation so far; files from the scratch folder were not moved.\n\n{t}</engram-earlier-conversation>\n\n")
+    format!("<engram-earlier-conversation>\n{why}\n\n{t}</engram-earlier-conversation>\n\n")
 }
 
-/// Put a folderless session into a product. Claude restarts there with the conversation so far.
+/// Put a folderless session into a product of its own workspace. Claude restarts there with the conversation so far.
 #[tauri::command]
 async fn move_session(app: AppHandle, session_id: i64, product_id: i64) -> R<()> {
-    let st = app.state::<AppState>();
     {
+        let st = app.state::<AppState>();
         let c = st.db.lock().unwrap();
         let s = db::session(&c, session_id).map_err(e)?;
-        let p = db::product(&c, product_id).map_err(e)?;
-        if s.workspace_id.is_some_and(|w| w != p.workspace_id) {
+        if s.workspace_id.is_some_and(|w| w != db::product(&c, product_id).map(|p| p.workspace_id).unwrap_or(w)) {
             return Err("That product is in another workspace".into());
         }
+    }
+    move_to(&app, session_id, None, Some(product_id)).await
+}
+
+/// Move a session into a product (its folder), a workspace with no folder, or neither: Free sessions.
+/// Claude restarts in the new place with the conversation so far.
+pub(crate) async fn move_to(app: &AppHandle, session_id: i64, ws: Option<i64>, product: Option<i64>) -> R<()> {
+    let st = app.state::<AppState>();
+    let (ws, place, path) = {
+        let c = st.db.lock().unwrap();
+        let s = db::session(&c, session_id).map_err(e)?;
         if s.status == "running" || s.status == "needs_you" {
             return Err("Stop the session before moving it".into());
         }
-    }
+        match (product, ws) {
+            (Some(id), _) => {
+                let p = db::product(&c, id).map_err(|_| format!("There is no product #{id}"))?;
+                (Some(p.workspace_id), p.name, p.repo_path)
+            }
+            (None, Some(id)) => (Some(id), db::workspace(&c, id).map_err(|_| format!("There is no workspace #{id}"))?.name, String::new()),
+            (None, None) => (None, "Free sessions".to_string(), String::new()),
+        }
+    };
     // shortcut: the old agent's exit is reported after this; a new agent started within those few ms could be dropped from the map. Track agent generations if that ever shows up.
     st.agents.lock().await.remove(&session_id);
     let c = st.db.lock().unwrap();
-    let p = db::product(&c, product_id).map_err(e)?;
-    db::set_session(&c, session_id, "product_id", &product_id).map_err(e)?;
-    db::set_session(&c, session_id, "workspace_id", &p.workspace_id).map_err(e)?;
+    db::set_session(&c, session_id, "product_id", &product).map_err(e)?;
+    db::set_session(&c, session_id, "workspace_id", &ws).map_err(e)?;
     db::set_session(&c, session_id, "acp_session_id", &None::<String>).map_err(e)?;
-    let ev = db::add_event(&c, session_id, "moved", &json!({"product": p.name, "path": p.repo_path})).map_err(e)?;
+    let ev = db::add_event(&c, session_id, "moved", &json!({"product": place, "path": path})).map_err(e)?;
     drop(c);
     let _ = app.emit("event", ev);
-    emit_session(&app, session_id);
+    emit_session(app, session_id);
     Ok(())
+}
+
+/// Claude Code and Codex sessions on this Mac, newest first. Engram's own sessions are left out.
+#[tauri::command]
+async fn import_list(app: AppHandle) -> R<Vec<import::Found>> {
+    let st = app.state::<AppState>();
+    let (ours, imported) = db::import_keys(&st.db.lock().unwrap()).map_err(e)?;
+    let root = st.root.clone();
+    let home = PathBuf::from(std::env::var("HOME").map_err(e)?);
+    let found = tauri::async_runtime::spawn_blocking(move || import::scan(&home)).await.map_err(e)?;
+    Ok(found.into_iter()
+        // A Claude Code session imported natively now carries its id as Engram's own: still list it, as imported.
+        .filter(|f| imported.contains(&f.key()) || (!Path::new(&f.cwd).starts_with(&root) && !ours.contains(&f.id)))
+        .map(|f| import::Found { imported: imported.contains(&f.key()), ..f })
+        .collect())
+}
+
+#[derive(serde::Deserialize)]
+struct ImportItem {
+    /// `Found::key` of the session.
+    key: String,
+    workspace_id: Option<i64>,
+    product_id: Option<i64>,
+}
+
+/// Bring sessions over with their whole history. A Claude Code session that lands in a product
+/// working in its own folder carries on in Claude Code itself; any other gets the conversation handed over.
+#[tauri::command]
+async fn import_sessions(app: AppHandle, items: Vec<ImportItem>) -> R<usize> {
+    let found = import_list(app.clone()).await?;
+    let h = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = h.state::<AppState>();
+        let mut n = 0;
+        for it in items {
+            let Some(f) = found.iter().find(|f| f.key() == it.key && !f.imported) else { continue };
+            let events = import::events(&f.source, Path::new(&f.path));
+            let c = st.db.lock().unwrap();
+            let (ws, folder) = match it.product_id {
+                Some(id) => {
+                    let p = db::product(&c, id).map_err(e)?;
+                    (Some(p.workspace_id), Some(p.repo_path))
+                }
+                None => (it.workspace_id, None),
+            };
+            let native = f.source == "claude" && folder.as_deref() == Some(f.cwd.as_str());
+            let from = if f.source == "claude" { "Claude Code" } else { "Codex" };
+            let marker = json!({"from": from, "cwd": f.cwd, "handover": !native});
+            let id = db::import_session(&c, ws, it.product_id, &f.title, &f.key(), native.then_some(f.id.as_str()), f.updated, &events, &marker).map_err(e)?;
+            drop(c);
+            emit_session(&h, id);
+            n += 1;
+        }
+        Ok(n)
+    }).await.map_err(e)?
 }
 
 /// Create (id 0) or update a to-do. Where it lives is set when it is created.
@@ -873,6 +978,8 @@ pub fn run() {
             send_prompt,
             respond_permission,
             move_session,
+            import_list,
+            import_sessions,
             notify,
             get_settings,
             save_settings,
@@ -927,12 +1034,50 @@ mod tests {
         assert!(super::diffs(&serde_json::json!({})).is_none());
     }
 
+    /// Imports one real Claude Code and one Codex session into a copy of Engram's database:
+    /// `ENGRAM_DB=<copy> cargo test imports_real_sessions -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn imports_real_sessions() {
+        let c = super::db::open(std::path::Path::new(&std::env::var("ENGRAM_DB").unwrap())).unwrap();
+        let found = super::import::scan(std::path::Path::new(&std::env::var("HOME").unwrap()));
+        for src in ["claude", "codex"] {
+            let f = found.iter().filter(|f| f.source == src).min_by_key(|f| std::fs::metadata(&f.path).unwrap().len()).unwrap();
+            let evs = super::import::events(src, std::path::Path::new(&f.path));
+            let marker = serde_json::json!({"from": src, "cwd": f.cwd, "handover": true});
+            let id = super::db::import_session(&c, None, None, &f.title, &f.key(), None, f.updated, &evs, &marker).unwrap();
+            let stored = super::db::events(&c, id).unwrap();
+            let s = super::db::session(&c, id).unwrap();
+            assert_eq!(stored.len(), evs.len() + 1);
+            assert_eq!(s.status, "done");
+            let t = super::transcript(&stored, "why");
+            println!("{src}: #{id} “{}” {} events, handover {} chars\n{}", s.title, stored.len(), t.len(), t.chars().take(400).collect::<String>());
+        }
+        let (_, imported) = super::db::import_keys(&c).unwrap();
+        assert_eq!(imported.len(), 2);
+    }
+
+    #[test]
+    fn context_after_moves_and_imports() {
+        let ev = |kind: &str, p: serde_json::Value| super::db::Event { id: 0, session_id: 1, kind: kind.into(), payload: p };
+        let (user, agent) = (ev("user", serde_json::json!({"text": "hi"})), ev("agent", serde_json::json!({"text": "ok"})));
+        let imported = |handover: bool| ev("imported", serde_json::json!({"handover": handover}));
+        assert_eq!(super::context_needed(&[]), (true, None));
+        assert_eq!(super::context_needed(&[user.clone(), agent.clone()]), (false, None));
+        assert_eq!(super::context_needed(&[user.clone(), ev("moved", serde_json::json!({})), ]), (true, Some(1)));
+        assert_eq!(super::context_needed(&[user.clone(), agent.clone(), imported(true)]), (true, Some(2)));
+        // Claude Code resumes it itself: no hand-over, and not a first message.
+        assert_eq!(super::context_needed(&[user.clone(), agent.clone(), imported(false)]), (false, None));
+        // Already replied to since the move.
+        assert_eq!(super::context_needed(&[ev("moved", serde_json::json!({})), user, agent]), (false, Some(0)));
+    }
+
     #[test]
     fn transcript_keeps_the_newest_text() {
         let ev = |kind: &str, text: &str| super::db::Event { id: 0, session_id: 1, kind: kind.into(), payload: serde_json::json!({"text": text}) };
-        let t = super::transcript(&[ev("user", "hi"), ev("tool", "x"), ev("agent", "hello")]);
+        let t = super::transcript(&[ev("user", "hi"), ev("tool", "x"), ev("agent", "hello")], "why");
         assert!(t.contains("User: hi\n\nYou: hello"));
-        let long = super::transcript(&[ev("user", &"é".repeat(20000)), ev("agent", "last")]);
+        let long = super::transcript(&[ev("user", &"é".repeat(30000)), ev("agent", "last")], "why");
         assert!(long.contains("(earlier messages left out)") && long.contains("You: last"));
     }
 }

@@ -95,6 +95,11 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if !has_role {
         c.execute("ALTER TABLE session ADD COLUMN role TEXT NOT NULL DEFAULT ''", [])?;
     }
+    // "claude:<id>" or "codex:<id>" for a session imported from that tool.
+    let has_source: bool = c.query_row("SELECT COUNT(*) > 0 FROM pragma_table_info('session') WHERE name='source'", [], |r| r.get(0))?;
+    if !has_source {
+        c.execute("ALTER TABLE session ADD COLUMN source TEXT NOT NULL DEFAULT ''", [])?;
+    }
     // Sessions that were mid-turn when the app quit are no longer running.
     c.execute(
         "UPDATE session SET status='review', activity='Interrupted when Engram closed' WHERE status IN ('running','needs_you')",
@@ -237,6 +242,27 @@ pub fn delete_todo(c: &Connection, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Claude Code ids of Engram's own sessions, and the `source` of every imported one.
+pub fn import_keys(c: &Connection) -> rusqlite::Result<(std::collections::HashSet<String>, std::collections::HashSet<String>)> {
+    let mut q = c.prepare("SELECT COALESCE(acp_session_id, ''), source FROM session")?;
+    let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((rows.iter().map(|r| r.0.clone()).collect(), rows.into_iter().map(|r| r.1).filter(|s| !s.is_empty()).collect()))
+}
+
+/// Add a session brought over from another tool, finished, with its history and then `marker` as events. Returns its id.
+#[allow(clippy::too_many_arguments)]
+pub fn import_session(c: &Connection, ws: Option<i64>, product: Option<i64>, title: &str, source: &str, acp: Option<&str>, updated: i64, events: &[(&str, Value)], marker: &Value) -> rusqlite::Result<i64> {
+    let tx = c.unchecked_transaction()?;
+    let id = add_session(&tx, ws, product, None, title, "", "default", "")?;
+    tx.execute("UPDATE session SET source=?2, acp_session_id=?3, status='done', updated_at=?4 WHERE id=?1", rusqlite::params![id, source, acp, updated])?;
+    for (kind, p) in events {
+        add_event(&tx, id, kind, p)?;
+    }
+    add_event(&tx, id, "imported", marker)?;
+    tx.commit()?;
+    Ok(id)
+}
+
 /// Delete a session, its sub-sessions and their events. Returns every deleted session id.
 pub fn delete_session(c: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
     let gone = ids(c, "WITH RECURSIVE t(id) AS (SELECT ?1 UNION SELECT s.id FROM session s JOIN t ON s.parent_id=t.id) SELECT id FROM t", id)?;
@@ -266,7 +292,8 @@ pub fn delete_workspace(c: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
     let gone = ids(c, "SELECT id FROM session WHERE workspace_id=?1", id)?;
     let tx = c.unchecked_transaction()?;
     tx.execute("DELETE FROM event WHERE session_id IN (SELECT id FROM session WHERE workspace_id=?1)", [id])?;
-    tx.execute("UPDATE session SET parent_id=NULL WHERE workspace_id=?1", [id])?;
+    // Sub-sessions can live elsewhere (a parent moved, or Chief moved them): they lose the parent, not their place.
+    tx.execute("UPDATE session SET parent_id=NULL WHERE parent_id IN (SELECT id FROM session WHERE workspace_id=?1)", [id])?;
     tx.execute("DELETE FROM session WHERE workspace_id=?1", [id])?;
     tx.execute("DELETE FROM todo WHERE workspace_id=?1", [id])?;
     tx.execute("DELETE FROM product WHERE workspace_id=?1", [id])?;
@@ -372,7 +399,10 @@ mod tests {
         gone.sort();
         assert_eq!(gone, vec![s, sub]);
         assert!(events(&c, s).unwrap().is_empty());
+        // A sub-session outside the workspace stays, without its parent.
+        let outside = add_session(&c, None, None, Some(s2), "Outside", "", "default", "").unwrap();
         assert_eq!(delete_workspace(&c, w).unwrap(), vec![s2]);
-        assert!(workspaces(&c).unwrap().is_empty() && sessions(&c).unwrap().is_empty() && todos(&c).unwrap().is_empty());
+        assert!(workspaces(&c).unwrap().is_empty() && todos(&c).unwrap().is_empty());
+        assert_eq!(sessions(&c).unwrap().iter().map(|s| (s.id, s.parent_id)).collect::<Vec<_>>(), vec![(outside, None)]);
     }
 }

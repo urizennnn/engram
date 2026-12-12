@@ -35,7 +35,10 @@ export type Event =
   | { id: number; session_id: number; kind: "tool"; payload: { toolCallId: string; title: string; kind?: string; status?: string; diffs?: FileDiff[] } }
   | { id: number; session_id: number; kind: "permission"; payload: { title: string; options: PermOption[]; answer: string | null } }
   | { id: number; session_id: number; kind: "plan"; payload: { entries: { content: string; status: string }[] } }
-  | { id: number; session_id: number; kind: "moved"; payload: { product: string; path: string } };
+  | { id: number; session_id: number; kind: "moved"; payload: { product: string; path: string } }
+  | { id: number; session_id: number; kind: "imported"; payload: { from: string; cwd: string; handover: boolean } };
+/** A Claude Code or Codex session on this Mac that Engram can import. updated is unix seconds. */
+export interface Found { source: "claude" | "codex"; id: string; path: string; title: string; cwd: string; updated: number; imported: boolean }
 
 export const STATUS_LABEL: Record<Status, string> = {
   todo: "To do", running: "Running", needs_you: "Needs you", review: "Review", done: "Done",
@@ -54,6 +57,8 @@ export const api = {
   createSession: (workspaceId: number | null, productId: number | null, parentId: number | null, title: string, prompt: string, start: boolean) =>
     invoke<Session>("create_session", { workspaceId, productId, parentId, title, prompt, start }),
   moveSession: (sessionId: number, productId: number) => invoke<void>("move_session", { sessionId, productId }),
+  importList: () => invoke<Found[]>("import_list"),
+  importSessions: (items: { key: string; workspace_id: number | null; product_id: number | null }[]) => invoke<number>("import_sessions", { items }),
   getEvents: (sessionId: number) => invoke<Event[]>("get_events", { sessionId }),
   sendPrompt: (sessionId: number, text: string) => invoke<void>("send_prompt", { sessionId, text }),
   respondPermission: (eventId: number, optionId: string) => invoke<void>("respond_permission", { eventId, optionId }),

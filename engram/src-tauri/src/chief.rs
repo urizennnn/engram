@@ -4,7 +4,7 @@
 use crate::{db, memory, AppState, R};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// The MCP server Chief's Claude Code gets. Its id only has to be unique on the connection.
 pub fn server() -> Value {
@@ -24,6 +24,7 @@ You do not do the work yourself: you plan it, start sessions with the engram too
 - Give each session a clear, self-contained first message: it knows nothing of this conversation.
 - When a session you started finishes or needs the user, Engram sends you a message that starts with [Engram update]. \
 Summarise it in a line or two and suggest the next step. Don't repeat the whole reply.
+- You can create workspaces and move sessions between workspaces, products and Free sessions when the user asks you to organise them.
 - You can't answer permission prompts. When a session needs the user, tell them to open it.
 - When you mention a session, link it as [its title](engram://session/ID).
 - Keep replies short.
@@ -162,6 +163,10 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "required": ["session_id"], "properties": {"session_id": id("The session.")}}},
         {"name": "stop_session", "description": "Stop a running session's current turn.",
          "inputSchema": {"type": "object", "required": ["session_id"], "properties": {"session_id": id("The session.")}}},
+        {"name": "create_workspace", "description": "Create a workspace: a group of products and sessions with its own memory. Returns its id.",
+         "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}},
+        {"name": "move_session", "description": "Move a session that is not working right now. Give a product_id to put it in that product (it then works in the product's folder), only a workspace_id for that workspace with no folder, or neither for Free sessions. Claude carries on there with the conversation so far.",
+         "inputSchema": {"type": "object", "required": ["session_id"], "properties": {"session_id": id("The session."), "workspace_id": id("Workspace to move it to, when there is no product."), "product_id": id("Product to move it into.")}}},
         {"name": "read_memory", "description": "The memory notes of a workspace, and of one of its products when product_id is given.",
          "inputSchema": {"type": "object", "required": ["workspace_id"], "properties": {"workspace_id": id("The workspace."), "product_id": id("A product in it.")}}}
     ])
@@ -255,6 +260,16 @@ async fn call(app: &AppHandle, name: &str, a: &Value) -> R<String> {
             crate::cancel(app.clone(), s.id).await?;
             Ok(format!("Stopped #{} “{}”.", s.id, s.title))
         }
+        "create_workspace" => {
+            let w = crate::add_workspace(&st, a["name"].as_str().unwrap_or(""))?;
+            let _ = app.emit("changed", ());
+            Ok(format!("Created workspace #{} “{}”.", w.id, w.name))
+        }
+        "move_session" => {
+            let s = target(&st, a)?;
+            crate::move_to(app, s.id, arg_id(a, "workspace_id")?, arg_id(a, "product_id")?).await?;
+            Ok(format!("Moved #{} “{}”.", s.id, s.title))
+        }
         "read_memory" => {
             let w = arg_id(a, "workspace_id")?.ok_or("workspace_id is required")?;
             let (wd, pd) = crate::memory_dirs(&st, w, arg_id(a, "product_id")?)?;
@@ -331,7 +346,7 @@ mod tests {
     #[test]
     fn lists_tools() {
         let names: Vec<String> = tools().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().into()).collect();
-        assert_eq!(names, ["overview", "start_session", "message_session", "read_session", "stop_session", "read_memory"]);
+        assert_eq!(names, ["overview", "start_session", "message_session", "read_session", "stop_session", "create_workspace", "move_session", "read_memory"]);
         let modes = &tools()[1]["inputSchema"]["properties"]["mode"]["enum"];
         assert!(!modes.as_array().unwrap().contains(&json!("auto")), "Chief must not start Trusted sessions");
     }

@@ -126,9 +126,11 @@ fn open(out: Arc<Mutex<Vec<f32>>>) -> R<(cpal::Stream, u32)> {
     let config = device.default_input_config().map_err(|e| format!("Microphone unavailable: {e}"))?;
     let (channels, rate) = (config.channels() as usize, config.sample_rate());
     let err = |e| eprintln!("microphone: {e}");
+    // A forgotten recording stops growing after 10 minutes (about 115 MB at 48 kHz); the first 10 minutes are kept.
+    let max = rate as usize * 600;
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => device.build_input_stream::<f32, _, _>(config.config(), move |d, _| push(&out, d, channels, |s| s), err, None),
-        cpal::SampleFormat::I16 => device.build_input_stream::<i16, _, _>(config.config(), move |d, _| push(&out, d, channels, |s| s as f32 / 32768.0), err, None),
+        cpal::SampleFormat::F32 => device.build_input_stream::<f32, _, _>(config.config(), move |d, _| push(&out, d, channels, max, |s| s), err, None),
+        cpal::SampleFormat::I16 => device.build_input_stream::<i16, _, _>(config.config(), move |d, _| push(&out, d, channels, max, |s| s as f32 / 32768.0), err, None),
         f => return Err(format!("Unsupported microphone format {f:?}")),
     }
     .map_err(|e| format!("Could not open the microphone: {e}"))?;
@@ -136,9 +138,9 @@ fn open(out: Arc<Mutex<Vec<f32>>>) -> R<(cpal::Stream, u32)> {
     Ok((stream, rate))
 }
 
-fn push<T: Copy>(out: &Mutex<Vec<f32>>, data: &[T], channels: usize, f: impl Fn(T) -> f32) {
+fn push<T: Copy>(out: &Mutex<Vec<f32>>, data: &[T], channels: usize, max: usize, f: impl Fn(T) -> f32) {
     let mut o = out.lock().unwrap();
-    for frame in data.chunks(channels.max(1)) {
+    for frame in data.chunks(channels.max(1)).take(max.saturating_sub(o.len())) {
         o.push(frame.iter().map(|&s| f(s)).sum::<f32>() / frame.len() as f32);
     }
 }
@@ -191,6 +193,9 @@ mod tests {
         assert_eq!(resample(&x, 48_000, 16_000).len(), 16_000);
         assert_eq!(resample(&x, 16_000, 16_000).len(), 48_000);
         assert_eq!(clean(" [BLANK_AUDIO] "), "");
+        let buf = Mutex::new(vec![]);
+        push(&buf, &[1.0f32, 3.0, 5.0, 7.0, 9.0, 11.0], 2, 2, |s| s); // stereo to mono, stopping at the cap
+        assert_eq!(*buf.lock().unwrap(), vec![2.0, 6.0]);
         assert!(silent(&[0.0; 16_000]) && silent(&[0.001; 100]) && !silent(&x));
         assert_eq!(clean(" Fix the  login bug (keyboard clicking) please."), "Fix the login bug please.");
     }

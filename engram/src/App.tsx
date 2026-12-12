@@ -6,6 +6,7 @@ import SettingsPanel, { applyTheme } from "./SettingsPanel";
 import SessionView, { DraftSession } from "./SessionView";
 import { Alert, alertFor, notifyOS, Target, onNotificationClick, onReturnFromNotification, REMIND_AFTER_MIN, remindersDue } from "./alerts";
 import { MenuItem, MenuList, MoreMenu, useDismiss } from "./Menu";
+import { ImportDialog } from "./Import";
 import MemoryPanel from "./Memory";
 import ChiefPanel from "./Chief";
 import Viewer, { ViewerItem } from "./Viewer";
@@ -19,7 +20,7 @@ const EMPTY: Record<Status, string> = {
 };
 
 /** "just now", "5m ago", "3h ago", "2d ago" from a unix time in seconds. */
-function ago(t: number) {
+export function ago(t: number) {
   const m = Math.floor((Date.now() / 1000 - t) / 60);
   if (m < 1) return "just now";
   if (m < 60) return `${m}m ago`;
@@ -37,7 +38,7 @@ export function Logo() {
 }
 
 type Kind = "workspace" | "product" | "session";
-type Dialog = null | "workspace" | "memory" | "settings" | { kind: "product"; workspace: Workspace } | { kind: "move"; sessionId: number } | { kind: "rename"; what: Kind; id: number; name: string } | { kind: "todo"; todo: Todo };
+type Dialog = null | "workspace" | "memory" | "settings" | "import" | { kind: "product"; workspace: Workspace } | { kind: "move"; sessionId: number } | { kind: "rename"; what: Kind; id: number; name: string } | { kind: "todo"; todo: Todo };
 
 export default function App() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -53,6 +54,7 @@ export default function App() {
   const [productId, setProductId] = useState<number | null>(null);
   const [openId, setOpenId] = useState<number | null>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
+  const reloadRef = useRef<() => unknown>(() => {});
   // A new session that has no row yet; the first message creates it.
   const [draft, setDraft] = useState<SessionDest | null>(null);
   const [toast, setToast] = useState<Alert | null>(null);
@@ -145,6 +147,8 @@ export default function App() {
       if (payload.status !== "needs_you" && payload.status !== "review") waiting.current.delete(payload.id);
       setSessions((all) => [payload, ...all.filter((s) => s.id !== payload.id)]);
     });
+    // Chief changed workspaces or sessions: load everything again.
+    const unChanged = listen("changed", () => reloadRef.current());
     const unClick = onNotificationClick(showTarget);
     // Native macOS banners report no click: clicking one brings Engram forward, which opens what it was about.
     const unReturn = onReturnFromNotification(showTarget);
@@ -160,7 +164,7 @@ export default function App() {
         tell({ ...w.alert, body: `Still waiting for you (${ago}): ${w.alert.body}` });
       }
     }, 30000);
-    return () => { void un.then((f) => f()); void unClick.then((l) => l.unregister()); void unReturn.then((f) => f()); clearInterval(tick); };
+    return () => { void un.then((f) => f()); void unChanged.then((f) => f()); void unClick.then((l) => l.unregister()); void unReturn.then((f) => f()); clearInterval(tick); };
   }, []);
   useEffect(() => {
     openRef.current = openId;
@@ -194,6 +198,7 @@ export default function App() {
   const go = (id: number | null) => { setWsId(id); setProductId(null); setOpenId(null); setDraft(null); };
   const openSession = show;
   const reload = () => api.listAll().then((d) => { setWorkspaces(d.workspaces); setProducts(d.products); setSessions(d.sessions); setTodos(d.todos); });
+  reloadRef.current = reload;
 
   // Deleting asks first and says what goes; folders and memory notes on disk always stay.
   const remove = async (what: Kind, id: number, name: string) => {
@@ -218,6 +223,7 @@ export default function App() {
   // The + menu offers what fits where you are: free, in a workspace (and product), or in a session.
   const newWorkspace: MenuItem = { label: "New workspace", sub: "Group products for one organisation", run: () => setDialog("workspace") };
   const newProduct = (w: Workspace): MenuItem => ({ label: "New product", sub: `in ${w.name}`, run: () => setDialog({ kind: "product", workspace: w }) });
+  const importItem: MenuItem = { label: "Import sessions", sub: "From Claude Code and Codex", run: () => setDialog("import") };
   let plus: MenuItem[];
   if (open_) {
     const sub: MenuItem = { label: "New session", sub: `inside “${open_.title}”`,
@@ -233,6 +239,7 @@ export default function App() {
       { label: "New free session", sub: "Not in any workspace",
       run: () => { setOpenId(null); setDraft({ workspaceId: null, productId: null, parentId: null, label: "Free session" }); } }];
   }
+  plus = [...plus, importItem];
 
   const counts = (st: Status) => visible.filter((s) => s.status === st).length;
   const summary = ws && wsProducts.length === 0 && visible.length === 0
@@ -390,6 +397,9 @@ export default function App() {
         <Switcher workspaces={workspaces} current={current} sessions={board} onClose={() => setSwitcher(false)}
           onPick={(id) => { go(id); setSwitcher(false); }} onNew={() => { setSwitcher(false); setDialog("workspace"); }} />
       )}
+      {dialog === "import" && (
+        <ImportDialog workspaces={workspaces} products={products} onClose={() => setDialog(null)} onDone={reload} />
+      )}
       {dialog === "settings" && settings && (
         <SettingsPanel initial={settings} onSaved={setSettings} onClose={() => setDialog(null)} />
       )}
@@ -501,11 +511,11 @@ function RenameDialog({ what, name, onClose, onSave }: { what: string; name: str
   );
 }
 
-export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
   return (
     <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}
       onKeyDown={(e) => e.key === "Escape" && onClose()}>
-      <div className="dialog" role="dialog" aria-label={title}>
+      <div className={`dialog${wide ? " wide" : ""}`} role="dialog" aria-label={title}>
         <h2>{title}</h2>
         {children}
       </div>

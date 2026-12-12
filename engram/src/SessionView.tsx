@@ -235,7 +235,8 @@ export function EventView({ ev, onAnswer, onOpenSession }: { ev: Event; onAnswer
       return <div className="msg-user">{ev.payload.text}</div>;
     case "agent": return <Markdown text={ev.payload.text} onOpenSession={onOpenSession} />;
     case "error": return <div className="msg-error">{ev.payload.text}</div>;
-    case "moved": return <div className="faint" style={{ fontSize: 12, textAlign: "center" }}>Moved to {ev.payload.product} · <span className="mono">{ev.payload.path}</span></div>;
+    case "moved": return <div className="faint" style={{ fontSize: 12, textAlign: "center" }}>Moved to {ev.payload.product}{ev.payload.path && <> · <span className="mono">{ev.payload.path}</span></>}</div>;
+    case "imported": return <div className="faint" style={{ fontSize: 12, textAlign: "center" }}>Imported from {ev.payload.from} · <span className="mono">{ev.payload.cwd}</span>{ev.payload.handover ? ". Your next message hands this conversation to Claude." : ""}</div>;
     case "plan":
       return (
         <div className="plan">

@@ -130,7 +130,9 @@ impl Browser {
         let not_found = || tauri::http::Response::builder().status(404).body(b"Not found".to_vec()).unwrap();
         let Some(path) = path else { return not_found() };
         match std::fs::read(&path) {
-            Ok(bytes) => tauri::http::Response::builder().header("Content-Type", mime(&path)).body(bytes).unwrap(),
+            // Tauri trusts pages from an app's own scheme like Engram itself, so a script in a served file (an SVG can
+            // carry one) could call Engram's commands. Served files never run scripts.
+            Ok(bytes) => tauri::http::Response::builder().header("Content-Type", mime(&path)).header("Content-Security-Policy", "script-src 'none'").body(bytes).unwrap(),
             Err(_) => not_found(),
         }
     }
